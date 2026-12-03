@@ -1,0 +1,430 @@
+---
+title: "A Dolphin Social Network"
+subtitle: "Data Challenge — Advanced Data Science"
+author: "Student name and surname"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 6, fig.align = 'center')
+```
+
+# Research questions {-}
+
+The analysis addresses three questions:
+
+1. Are connected dolphins friends or lovers?
+2. Do female dolphins have higher degree, closeness, betweenness and PageRank than male dolphins?
+3. How strongly are these four centrality measures correlated?
+
+
+
+```{r install, eval=FALSE, include=FALSE}
+install.packages(c('readr', 'dplyr', 'tidyr', 'ggplot2', 'igraph',
+                   'tidygraph', 'ggraph', 'corrplot', 'circlize', 'knitr', 'kableExtra', 'scales'))
+```
+
+```{r packages, include=FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(corrplot)
+library(circlize)
+library(knitr)
+
+set.seed(2026)
+```
+
+```{r import, include=FALSE}
+base_url <- 'https://users.dimi.uniud.it/~massimo.franceschet/ns/plugandplay/challenges/dolphins/'
+read_course_csv <- function(filename) {
+  path <- if (file.exists(filename)) filename else paste0(base_url, filename)
+  read_csv(path, show_col_types = FALSE)
+}
+
+nodes_raw <- read_course_csv('dolphin_nodes.csv')
+edges_raw <- read_course_csv('dolphin_edges.csv')
+
+```
+
+```{r prepare, include=FALSE}
+stopifnot(all(c('name', 'sex') %in% names(nodes_raw)))
+stopifnot(all(c('x', 'y') %in% names(edges_raw)))
+
+nodes <- nodes_raw |>
+  mutate(id = as.character(row_number()),
+         sex = toupper(trimws(as.character(sex))),
+         sex = if_else(sex %in% c('F', 'M'), sex, 'Unknown')) |>
+  select(id, name, sex)
+
+edges <- edges_raw |>
+  transmute(from = as.character(x), to = as.character(y)) |>
+  distinct()
+
+stopifnot(!anyNA(edges$from), !anyNA(edges$to))
+stopifnot(all(edges$from %in% nodes$id), all(edges$to %in% nodes$id))
+
+# The data are an undirected binary network.
+g <- igraph::graph_from_data_frame(
+  edges,
+  vertices = nodes |> transmute(id, dolphin_name = name, sex),
+  directed = FALSE
+)
+stopifnot(!any(igraph::which_loop(g)))
+stopifnot(igraph::is_simple(g))
+
+```
+
+# Are tied dolphins friends or lovers?
+
+We examine whether the endpoints of each edge have the same sex (`homo = TRUE`) or different sexes (`homo = FALSE`).
+We use an explicit colour encoding for edges throughout this section:
+
+- **Purple — F–F:** female–female associations.
+- **Blue — M–M:** male–male associations.
+- **Green — F–M:** mixed-sex associations.
+- **Grey — Unknown:** at least one endpoint has unknown sex.
+
+
+
+```{r edge-sex-classification, include=FALSE}
+# A single classification controls all graphs and the summary table.
+edge_table <- igraph::as_data_frame(g, what = 'edges') |>
+  dplyr::left_join(nodes |> dplyr::select(from = id, sex_from = sex), by = 'from') |>
+  dplyr::left_join(nodes |> dplyr::select(to = id, sex_to = sex), by = 'to') |>
+  dplyr::mutate(
+    homo = sex_from == sex_to &
+      sex_from %in% c('F', 'M') & sex_to %in% c('F', 'M'),
+    tie_type = dplyr::case_when(
+      sex_from == 'F' & sex_to == 'F' ~ 'F-F',
+      sex_from == 'M' & sex_to == 'M' ~ 'M-M',
+      (sex_from == 'F' & sex_to == 'M') |
+        (sex_from == 'M' & sex_to == 'F') ~ 'F-M',
+      TRUE ~ 'Unknown'
+    )
+  )
+
+edge_palette <- c('F-F' = '#8750B5',  # Purple
+                  'M-M' = '#3678CC',  # Blue
+                  'F-M' = '#259A68',  # Green
+                  'Unknown' = '#A3A3A3')
+node_palette <- c('F' = '#B95EAD',
+                  'M' = '#3678CC',
+                  'Unknown' = '#A3A3A3')
+
+# Preserve the existing vertex and edge order; set edge attributes on the full graph.
+stopifnot(nrow(edge_table) == igraph::ecount(g))
+g <- igraph::set_edge_attr(g, 'tie_type', value = edge_table$tie_type)
+network <- tidygraph::as_tbl_graph(g)
+```
+
+## Original social network
+
+The complete graph contains **all dolphins and all recorded ties**. A Fruchterman–Reingold layout is used to position the dolphins.
+
+```{r network-sex, fig.width=10, fig.height=8}
+set.seed(2026)
+ggraph::ggraph(network, layout = 'fr') +
+  ggraph::geom_edge_link(ggplot2::aes(edge_colour = tie_type),
+                         alpha = 0.68, linewidth = 0.75,
+                         show.legend = TRUE) +
+  ggraph::geom_node_point(ggplot2::aes(colour = sex), size = 3.9) +
+  ggraph::scale_edge_colour_manual(values = edge_palette,
+                                    limits = names(edge_palette),
+                                    drop = FALSE, name = 'Association') +
+  ggplot2::scale_colour_manual(values = node_palette, name = 'Dolphin sex') +
+  ggplot2::labs(title = 'Dolphin social network — all observed ties',
+                subtitle = 'Purple F–F | Blue M–M | Green F–M | Grey unknown') +
+  ggraph::theme_graph(base_family = 'sans') +
+  ggplot2::theme(legend.position = 'bottom')
+```
+
+
+
+## Same-sex vs mixed-sex associations
+
+To understand the composition of social ties, we classify every edge as F–F, M–M, F–M, or Unknown. These are **sex combinations, not relationship types**. Percentages in the first figure are computed over *all* observed ties; the separate same-sex versus mixed-sex comparison excludes ties with missing sex information.
+
+```{r sex-ties}
+tie_summary <- edge_table |>
+  dplyr::count(tie_type, name = 'ties') |>
+  tidyr::complete(tie_type = c('F-F', 'M-M', 'F-M', 'Unknown'), fill = list(ties = 0L)) |>
+  dplyr::mutate(percent_of_all = 100 * ties / sum(ties))
+
+known_ties <- edge_table |> dplyr::filter(tie_type != 'Unknown')
+stopifnot(nrow(known_ties) > 0L)
+same_n <- sum(known_ties$homo)
+mixed_n <- sum(!known_ties$homo)
+same_pct <- 100 * same_n / nrow(known_ties)
+mixed_pct <- 100 * mixed_n / nrow(known_ties)
+
+knitr::kable(tie_summary, digits = 1,
+             col.names = c('Association', 'Number of ties', 'Share of all ties (%)'),
+             caption = 'Observed edges classified by endpoint sex')
+```
+
+```{r tie-bars, fig.width=10, fig.height=5.5}
+tie_plot <- tie_summary |>
+  dplyr::mutate(
+    tie_type = factor(tie_type, levels = rev(c('F-F', 'M-M', 'F-M', 'Unknown'))),
+    label = sprintf('%.1f%%  (n = %d)', percent_of_all, ties)
+  )
+
+ggplot2::ggplot(tie_plot,
+                ggplot2::aes(x = tie_type, y = percent_of_all, fill = tie_type)) +
+  ggplot2::geom_col(width = 0.65, show.legend = FALSE) +
+  ggplot2::geom_text(ggplot2::aes(label = label),
+                     hjust = -0.07, size = 4.1, fontface = 'bold') +
+  ggplot2::coord_flip(clip = 'off') +
+  ggplot2::scale_fill_manual(values = edge_palette, drop = FALSE) +
+  ggplot2::scale_y_continuous(
+    limits = c(0, max(tie_plot$percent_of_all) * 1.38),
+    breaks = scales::pretty_breaks(n = 5),
+    labels = function(x) paste0(x, '%'),
+    expand = ggplot2::expansion(mult = c(0, 0))
+  ) +
+  ggplot2::labs(
+    title = 'Which types of dolphins are seen together?',
+    subtitle = 'Percentages of all observed associations (n shown in labels)',
+    x = NULL, y = 'Share of all ties'
+  ) +
+  ggplot2::theme_minimal(base_size = 12) +
+  ggplot2::theme(
+    panel.grid.major.y = ggplot2::element_blank(),
+    panel.grid.minor = ggplot2::element_blank(),
+    plot.margin = ggplot2::margin(10, 35, 10, 10)
+  )
+```
+
+**Interpretation.** Among the `r nrow(known_ties)` ties for which both dolphins' sex is known, `r same_n` (`r sprintf('%.1f', same_pct)`%) are same-sex associations and `r mixed_n` (`r sprintf('%.1f', mixed_pct)`%) are mixed-sex associations. `r if (same_pct > mixed_pct) 'Same-sex ties are more frequent in these observations.' else if (same_pct < mixed_pct) 'Mixed-sex ties are more frequent in these observations.' else 'The two groups have equal frequencies in these observations.'` 
+
+
+We conclude in this network ,  Dolphins like to be friend rather than lovers.
+
+# Do females perform better on network centrality?
+
+We compare the four centrality metrics using the **same complete network**, so paths involving dolphins with unknown sex still contribute to the calculations. Higher centrality indicates a more central *network position*.
+
+## Female vs male: four centralities in one table
+
+ A descriptive comparison of sexes trough their centralities: 
+The table contains **two rows (females and males)** and **four centrality columns**. Each value is the mean centrality over the dolphins of that sex; the higher of the two means is highlighted for each metric.
+
+```{r centralities, include=FALSE}
+connected <- igraph::is_connected(g)
+metric_names <- c('degree', 'closeness', 'betweenness', 'pagerank')
+centrality <- tibble::tibble(
+  id = as.character(igraph::V(g)$name),
+  sex = as.character(igraph::V(g)$sex),
+  degree = as.numeric(igraph::degree(g, mode = 'all')),
+  closeness = if (connected) {
+    as.numeric(igraph::closeness(g, normalized = TRUE))
+  } else {
+    rep(NA_real_, igraph::vcount(g))
+  },
+  betweenness = as.numeric(igraph::betweenness(g, directed = FALSE, normalized = TRUE)),
+  pagerank = as.numeric(igraph::page_rank(g, directed = FALSE, damping = 0.85)$vector)
+) |>
+  dplyr::left_join(nodes |> dplyr::select(id, name), by = 'id') |>
+  dplyr::relocate(id, name, sex)
+stopifnot(nrow(centrality) == igraph::vcount(g))
+comparison <- centrality |> dplyr::filter(sex %in% c('F', 'M'))
+```
+
+```{r centrality-sex-table, results='asis'}
+sex_mean <- comparison |>
+  dplyr::group_by(sex) |>
+  dplyr::summarise(dplyr::across(dplyr::all_of(metric_names),
+                                ~ mean(.x, na.rm = TRUE)), .groups = 'drop') |>
+  dplyr::arrange(match(sex, c('F', 'M')))
+sex_mean$sex <- dplyr::recode(sex_mean$sex, F = 'Female', M = 'Male')
+
+# Highlight the winning mean in each column; ties are highlighted in both rows.
+cell_table <- sex_mean
+for (metric in metric_names) {
+  vals <- sex_mean[[metric]]
+  winning <- is.finite(vals) & vals == max(vals, na.rm = TRUE)
+  cell_table[[metric]] <- kableExtra::cell_spec(
+    sprintf('%.4f', vals), format = 'html',
+    bold = winning,
+    background = ifelse(winning, '#E7F5E9', 'transparent'),
+    color = ifelse(winning, '#175E35', '#222222')
+  )
+}
+knitr::kable(cell_table, format = 'html', escape = FALSE,
+             col.names = c('Sex', 'Degree', 'Closeness', 'Betweenness', 'PageRank'),
+             caption = 'Mean centrality by sex — highlighted values are higher') |>
+  kableExtra::kable_styling(bootstrap_options = c('striped', 'condensed'), full_width = FALSE)
+```
+
+
+
+## Four overall central dolphins per sex and their connections
+
+Let's   identify  the best(4) dolphins in based on centalities. **one group of four females and one group of four males** that rank highly **across all four measures simultaneously**. Within each sex, we rank dolphins separately by Degree, Closeness, Betweenness and PageRank (rank 1 means highest centrality), then calculate each dolphin's **mean rank**. Lower mean rank indicates a more consistently central dolphin. This rank-based approach gives the four measures equal importance without adding values measured on different scales.
+
+```{r top-four-overall}
+ranked_dolphins <- comparison |>
+  dplyr::group_by(sex) |>
+  dplyr::mutate(
+    rank_degree = dplyr::min_rank(dplyr::desc(degree)),
+    rank_closeness = dplyr::min_rank(dplyr::desc(closeness)),
+    rank_betweenness = dplyr::min_rank(dplyr::desc(betweenness)),
+    rank_pagerank = dplyr::min_rank(dplyr::desc(pagerank))
+  ) |>
+  dplyr::ungroup() |>
+  dplyr::mutate(
+    mean_rank = rowMeans(dplyr::across(dplyr::starts_with('rank_')),
+                         na.rm = TRUE)
+  )
+
+# Four individuals per sex, selected *once* using all centralities.
+top8 <- ranked_dolphins |>
+  dplyr::group_by(sex) |>
+  dplyr::arrange(mean_rank, dplyr::desc(degree), name, .by_group = TRUE) |>
+  dplyr::slice_head(n = 4) |>
+  dplyr::mutate(overall_rank = dplyr::row_number()) |>
+  dplyr::ungroup() |>
+  dplyr::arrange(sex, overall_rank)
+
+stopifnot(nrow(top8) == 8L, sum(top8$sex == 'F') == 4L,
+          sum(top8$sex == 'M') == 4L)
+
+knitr::kable(
+  top8 |>
+    dplyr::transmute(Sex = dplyr::recode(sex, F = 'Female', M = 'Male'),
+                     Rank = overall_rank, Dolphin = name,
+                     Degree = degree, Closeness = closeness,
+                     Betweenness = betweenness, PageRank = pagerank,
+                     Mean_rank = mean_rank),
+  digits = 4,
+  caption = 'Four most consistently central dolphins of each sex'
+)
+```
+
+### Chord diagram: observed connections among the selected eight dolphins
+
+The eight sectors represent the four selected females and four selected males.
+We are observing that the top  males are connecting together instead  between females one is alone. 
+However, there is M-F edge between the best female SN4 and Topless. 
+
+
+```{r top-eight-chord, fig.width=10, fig.height=9}
+selected_ids <- as.character(top8$id)
+selected_nodes <- top8 |>
+  dplyr::mutate(display = paste0(name, ' (', sex, ')'))
+
+# Check ties using the original graph, not by guessing from rankings.
+selected_edges <- edge_table |>
+  dplyr::filter(from %in% selected_ids, to %in% selected_ids) |>
+  dplyr::left_join(selected_nodes |> dplyr::select(from = id, source = display),
+                   by = 'from') |>
+  dplyr::left_join(selected_nodes |> dplyr::select(to = id, target = display),
+                   by = 'to')
+
+# Initialize all eight sectors explicitly, including dolphins with no
+# direct ties among this selected group.
+sector_colours <- stats::setNames(
+  unname(node_palette[selected_nodes$sex]), selected_nodes$display
+)
+circlize::circos.clear()
+circlize::circos.par(start.degree = 90, gap.degree = 5)
+circlize::circos.initialize(factors = selected_nodes$display,
+                            xlim = c(0, 1))
+circlize::circos.trackPlotRegion(
+  ylim = c(0, 1), track.height = 0.16, bg.border = NA,
+  panel.fun = function(x, y) {
+    sector <- circlize::get.cell.meta.data('sector.index')
+    xx <- circlize::get.cell.meta.data('xlim')
+    yy <- circlize::get.cell.meta.data('ylim')
+    circlize::circos.rect(xx[1], yy[1], xx[2], yy[2],
+                          col = sector_colours[[sector]], border = 'white')
+    circlize::circos.text(mean(xx), mean(yy), labels = sector,
+                          facing = 'clockwise', niceFacing = TRUE,
+                          adj = c(0.5, 0.5), cex = 0.52, col = 'white')
+  }
+)
+if (nrow(selected_edges) > 0L) {
+  for (j in seq_len(nrow(selected_edges))) {
+    circlize::circos.link(
+      selected_edges$source[j], c(0.25, 0.75),
+      selected_edges$target[j], c(0.25, 0.75),
+      col = grDevices::adjustcolor(
+        edge_palette[[selected_edges$tie_type[j]]], alpha.f = 0.7),
+      border = NA
+    )
+  }
+}
+graphics::title('Direct associations among the eight overall leaders')
+graphics::legend('topleft', legend = c('Female–female', 'Male–male',
+                                    'Female–male'),
+                 fill = unname(edge_palette[c('F-F','M-M','F-M')]),
+                 bty = 'n', cex = 0.78)
+circlize::circos.clear()
+```
+
+```{r top-eight-connectivity}
+# Summarise both within-sex and cross-sex edges among the eight dolphins.
+selected_ties_summary <- tibble::tibble(
+  Association = c('Female–female', 'Male–male', 'Female–male'),
+  `Observed ties` = c(sum(selected_edges$tie_type == 'F-F'),
+                      sum(selected_edges$tie_type == 'M-M'),
+                      sum(selected_edges$tie_type == 'F-M')),
+  `Possible pairs` = c(choose(4, 2), choose(4, 2), 4 * 4)
+) |>
+  dplyr::mutate(`Connected pairs (%)` =
+                  100 * `Observed ties` / `Possible pairs`)
+knitr::kable(selected_ties_summary, digits = 1,
+             caption = 'Direct connectivity within the selected group of eight')
+```
+
+
+# Correlation between centrality measures
+
+## Pearson correlation matrix and corrplot
+
+The goal was to determine whether dolphins scoring high on one measure of centrality also scored high on the other measure.
+
+The correlation matrix and `corrplot` **directly answer the research question**.
+
+```{r correlations}
+centrality_complete <- centrality |>
+  dplyr::select(dplyr::all_of(metric_names)) |>
+  tidyr::drop_na()
+stopifnot(nrow(centrality_complete) >= 3L)
+pearson_cor <- stats::cor(centrality_complete, method = 'pearson')
+knitr::kable(round(pearson_cor, 3), caption = 'Pearson centrality correlation matrix')
+```
+
+**Correlation visualization.**  A heat map of Pearson coefficients.
+
+```{r corrplot-pearson, fig.width=8, fig.height=7}
+corrplot::corrplot(
+  pearson_cor, method = 'color', type = 'upper',
+  order = 'hclust', addCoef.col = 'black', number.cex = 0.85,
+  tl.col = 'black', tl.srt = 35,
+  col = grDevices::colorRampPalette(c('#3B6EA5', 'white', '#C34A62'))(200),
+  title = 'Pearson correlations', mar = c(0, 0, 2, 0)
+)
+```
+
+**Answer to Question 3.**  
+Degree and PageRank show an exceptionally strong positive correlation (**r = 0.983**): dolphins with more direct ties also tend to have higher PageRank scores.  
+
+Degree–Closeness (**0.713**) and Closeness–Betweenness (**0.666**) show moderately strong positive associations, while Closeness–PageRank (**0.622**) and Betweenness–PageRank (**0.602**) are somewhat weaker.  
+
+Degree–Betweenness has the lowest correlation (**0.590**), indicating that having many direct connections does not necessarily mean acting as a bridge between dolphins.  
+
+Overall, the four measures overlap but capture different aspects of network position; correlation does not establish causality.
